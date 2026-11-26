@@ -56,6 +56,8 @@ actor ActivityWatcher {
     static let thresholdRange: ClosedRange<Double> = 1...20
     static let defaultThreshold: Double = 3
     static let topGroupLimit = 5
+    /// Kolik úrovní rodičů se nejvýš prochází při hledání sledovaného předka.
+    static let maxAncestorDepth = 32
 
     private struct Usage {
         /// Čas startu procesu v jednotkách `mach_absolute_time`; odliší znovupoužité PID.
@@ -132,10 +134,15 @@ actor ActivityWatcher {
         var unreadable = 0
         var totalDelta: UInt64 = 0
 
+        // 1. průchod: rodič každého procesu a přímá shoda se vzory.
+        var parents: [pid_t: pid_t] = [:]
+        parents.reserveCapacity(pids.count)
+        var direct: [pid_t: String] = [:]
         for pid in pids where pid > 0 && pid != ownPID {
             let decided: String?
             let cached = decisions[pid]
             if let identity = readIdentity(of: pid, preferShort: cached?.startSec == Self.shortIdentityMark) {
+                parents[pid] = identity.ppid
                 if let cached, cached.startSec == identity.startSec,
                    cached.startUsec == identity.startUsec, cached.comm == identity.comm {
                     decided = cached.name
@@ -148,7 +155,32 @@ actor ActivityWatcher {
                 // Bez údajů k ověření se nic nepamatuje.
                 decided = matchingName(of: pid)
             }
-            guard let name = decided else { continue }
+            if let decided { direct[pid] = decided }
+        }
+
+        // 2. průchod: počítají se i potomci sledovaných procesů. Když AI spustí Blender, ffmpeg nebo
+        // překlad, sama skoro nevytěžuje CPU, ale pracuje. Takový proces se započítá pod svého předka.
+        var inherited: [pid_t: String?] = [:]
+        func owner(of pid: pid_t) -> String? {
+            if let name = direct[pid] { return name }
+            if let known = inherited[pid] { return known }
+            var chain: [pid_t] = []
+            var current = pid
+            var found: String?
+            for _ in 0..<Self.maxAncestorDepth {
+                guard let parent = parents[current], parent > 1, parent != current else { break }
+                if let name = direct[parent] { found = name; break }
+                if let known = inherited[parent] { found = known; break }
+                chain.append(current)
+                current = parent
+            }
+            chain.append(current)
+            for visited in chain where direct[visited] == nil { inherited[visited] = .some(found) }
+            return found
+        }
+
+        for pid in pids where pid > 0 && pid != ownPID {
+            guard let name = owner(of: pid) else { continue }
             matched += 1
             var delta: UInt64 = 0
             if let usage = readUsage(of: pid) {
@@ -236,7 +268,7 @@ actor ActivityWatcher {
         return processName
     }
 
-    private typealias Identity = (startSec: UInt64, startUsec: UInt64, comm: (UInt64, UInt64))
+    private typealias Identity = (startSec: UInt64, startUsec: UInt64, comm: (UInt64, UInt64), ppid: pid_t)
 
     /// Čas startu a krátký název procesu jedním levným voláním. Cizí procesy (root) plný údaj
     /// nevydají; u nich stačí zkrácená podoba bez času startu, doplněná o rodiče a vlastníka.
@@ -250,7 +282,7 @@ actor ActivityWatcher {
                 (bytes.loadUnaligned(fromByteOffset: 0, as: UInt64.self),
                  bytes.loadUnaligned(fromByteOffset: 8, as: UInt64.self))
             }
-            return (info.pbi_start_tvsec, info.pbi_start_tvusec, comm)
+            return (info.pbi_start_tvsec, info.pbi_start_tvusec, comm, pid_t(bitPattern: info.pbi_ppid))
         }
         return preferShort ? nil : readShortIdentity(of: pid)
     }
@@ -264,7 +296,8 @@ actor ActivityWatcher {
              bytes.loadUnaligned(fromByteOffset: 8, as: UInt64.self))
         }
         // Skutečný čas startu v sekundách nikdy nedosáhne UInt64.max, takže se obě podoby nespletou.
-        return (Self.shortIdentityMark, UInt64(short.pbsi_ppid) << 32 | UInt64(short.pbsi_uid), comm)
+        return (Self.shortIdentityMark, UInt64(short.pbsi_ppid) << 32 | UInt64(short.pbsi_uid), comm,
+                pid_t(bitPattern: short.pbsi_ppid))
     }
 
     private static let shortIdentityMark = UInt64.max
